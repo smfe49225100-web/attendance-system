@@ -5,6 +5,8 @@ from datetime import datetime
 import gspread
 from google.oauth2.service_account import Credentials
 import pytz
+import json
+import os
 
 app = FastAPI(title="LLM 工具專用 - 差勤系統 API 集")
 
@@ -15,13 +17,27 @@ SCOPES = [
 ]
 
 try:
-    creds = Credentials.from_service_account_file("creds.json", scopes=SCOPES)
+    # 優先嘗試從 Zeabur 環境變數讀取憑證
+    creds_json_str = os.getenv("GOOGLE_CREDS_JSON")
+    
+    if creds_json_str:
+        # 如果有環境變數，將 JSON 字串解析為字典載入
+        creds_dict = json.loads(creds_json_str)
+        creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
+        print("ℹ️ 成功透過環境變數 GOOGLE_CREDENTIALS 初始化 Google Sheets")
+    else:
+        # 如果沒有環境變數，回退到原本的讀取本地檔案模式
+        creds = Credentials.from_service_account_file("creds.json", scopes=SCOPES)
+        print("ℹ️ 成功透過本地 creds.json 檔案初始化 Google Sheets")
+        
     gc = gspread.authorize(creds)
     
     SHEET_NAME = "差勤紀錄表" 
     workbook = gc.open(SHEET_NAME)
     member_sheet = workbook.worksheet("員工名單")
     log_sheet = workbook.worksheet("差勤紀錄")
+    print("✅ Google Sheets 所有的工作表皆成功載入！")
+    
 except Exception as e:
     print(f"❌ Google Sheets 初始化失敗: {e}")
     member_sheet, log_sheet = None, None
