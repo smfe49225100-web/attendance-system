@@ -1,0 +1,293 @@
+import logging
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from datetime import datetime
+import gspread
+from google.oauth2.service_account import Credentials
+import pytz
+
+app = FastAPI(title="LLM 工具專用 - 差勤系統 API 集")
+
+# ----------------- 1. 初始化 Google Sheets 連線 -----------------
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive"
+]
+
+try:
+    creds = Credentials.from_service_account_file("creds.json", scopes=SCOPES)
+    gc = gspread.authorize(creds)
+    
+    SHEET_NAME = "差勤紀錄表" 
+    workbook = gc.open(SHEET_NAME)
+    member_sheet = workbook.worksheet("員工名單")
+    log_sheet = workbook.worksheet("差勤紀錄")
+except Exception as e:
+    print(f"❌ Google Sheets 初始化失敗: {e}")
+    member_sheet, log_sheet = None, None
+
+
+# ----------------- 🎯 輔助函式：用 LINEID 找員工 -----------------
+def find_member_by_line_id(line_id: str):
+    all_members = member_sheet.get_all_records()
+    for member in all_members:
+        if str(member.get("LINEID")).strip() == line_id.strip():
+            return member
+    return None
+
+
+# ----------------- 2. 定義各 API 的資料格式 (Pydantic) -----------------
+class BindRequest(BaseModel):
+    userId: str       # LINE 用戶唯一識別碼
+    employeeName: str # 員工輸入的真實姓名
+
+class PunchRequest(BaseModel):
+    userId: str       # LINE 用戶唯一識別碼
+    actionType: str   # 傳入 "上班" 或 "下班"
+
+#class LeaveRequest(BaseModel):
+#    userId: str       # LINE 用戶唯一識別碼
+#    reason: str = ""  # 請假原因/備註
+
+class LeaveRequest(BaseModel):
+    userId: str      # LINE 用戶唯一識別碼
+    reason: str = "" # 請假原因/備註   
+    targetDate: str | None = None    
+
+class QueryRequest(BaseModel):
+    userId: str       # LINE 用戶唯一識別碼
+
+
+# ----------------- 3. 核心 API 路由 -----------------
+
+# 🛠️ API 1：LINEID 綁定用 API
+@app.post("/api/member/bind")
+def bind_line_id(request: BindRequest):
+    try:
+        all_member_values = member_sheet.get_all_values()
+        name_found_index = None
+        
+        # 搜尋名字 (B欄，索引 1)
+        for i in range(1, len(all_member_values)):
+            if all_member_values[i][1].strip() == request.employeeName.strip():
+                # 檢查是否被綁定過
+                if all_member_values[i][2].strip() != "":
+                    raise HTTPException(status_code=400, detail="此員工姓名已被其他 LINE 帳號綁定。")
+                name_found_index = i + 1
+                break
+                
+        if not name_found_index:
+            raise HTTPException(status_code=404, detail=f"在員工名單中找不到姓名：【{request.employeeName}】")
+            
+        # 寫入 LINEID (C欄)
+        member_sheet.update_cell(name_found_index, 3, request.userId)
+        return {"status": "success", "message": f"員工【{request.employeeName}】LINE 帳號綁定成功！"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# 🛠️ API 2：上下班打卡紀錄的 API
+@app.post("/api/attendance/punch")
+def punch_clock(request: PunchRequest):
+
+    member = find_member_by_line_id(request.userId)
+
+    if not member:
+        raise HTTPException(
+            status_code=403,
+            detail="此 LINE 帳號尚未綁定，請先呼叫綁定 API。"
+        )
+
+    tw = pytz.timezone("Asia/Taipei")
+    now = datetime.now(tw)
+
+    current_date = now.strftime("%Y-%m-%d")
+    current_time = now.strftime("%H:%M:%S")
+
+    # 取得今天此員工所有打卡紀錄
+    all_logs = log_sheet.get_all_records()
+
+    today_logs = [
+        str(log.get("差勤狀態"))
+        for log in all_logs
+        if (
+            str(log.get("日期")) == current_date
+            and str(log.get("員工編號")) == str(member.get("員工編號"))
+        )
+    ]
+
+    # 下班前必須先上班
+    if request.actionType == "下班" and "上班" not in today_logs:
+        raise HTTPException(
+            status_code=400,
+            detail="今天尚未完成上班打卡，無法進行下班打卡。"
+        )
+
+    # 已下班後不可再上班
+    if request.actionType == "上班" and "下班" in today_logs:
+        raise HTTPException(
+            status_code=400,
+            detail="今天已經完成下班打卡，不能再次上班。"
+        )
+
+    # 同一天不能重複打相同卡別
+    if request.actionType in today_logs:
+        raise HTTPException(
+            status_code=400,
+            detail=f"今天已經完成【{request.actionType}】打卡，無法重複打卡。"
+        )
+
+    # 寫入紀錄
+    try:
+        new_row = [
+            current_date,
+            current_time,
+            member.get("員工編號"),
+            member.get("姓名"),
+            request.actionType,
+            ""
+        ]
+
+        log_sheet.append_row(new_row)
+
+    except Exception as e:
+        logging.error(f"Error writing to Google Sheets: {e}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="無法寫入差勤紀錄表，請稍後再試。"
+        )
+
+    return {
+        "status": "success",
+        "message": f"【{member.get('姓名')}】{request.actionType}打卡成功！",
+        "time": current_time
+    }
+
+# 🛠️ API 3：請假紀錄的 API
+@app.post("/api/attendance/leave")
+def record_leave(request: LeaveRequest):
+
+    # ======================
+    # 1. 找員工
+    # ======================
+    member = find_member_by_line_id(request.userId)
+    if not member:
+        raise HTTPException(status_code=403, detail="此 LINE 帳號尚未綁定。")
+
+    # ======================
+    # 2. 時間（台灣）
+    # ======================
+    tw = pytz.timezone("Asia/Taipei")
+    now = datetime.now(tw)
+
+    # ======================
+    # 3. 決定請假日期
+    # ======================
+    if request.targetDate:
+        try:
+            leave_date = datetime.strptime(request.targetDate, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="targetDate 格式錯誤，請使用 YYYY-MM-DD"
+            )
+    else:
+        leave_date = now
+
+    current_date = leave_date.strftime("%Y-%m-%d")
+
+    # ======================
+    # 4. 時間規則（你要求的）
+    # ======================
+    if request.targetDate:
+        current_time = "00:00:00"   # 未來請假固定時間
+    else:
+        current_time = now.strftime("%H:%M:%S")
+
+    # ======================
+    # 5. 日期限制
+    # ======================
+    if leave_date.date() < now.date():
+        raise HTTPException(status_code=400, detail="不能申請過去日期的請假")
+
+    if (leave_date.date() - now.date()).days > 30:
+        raise HTTPException(status_code=400, detail="請假不可超過 30 天後")
+
+    # ======================
+    # 6. 查詢當日紀錄
+    # ======================
+    all_logs = log_sheet.get_all_records()
+
+    today_logs = [
+        str(log.get("差勤狀態"))
+        for log in all_logs
+        if (
+            str(log.get("日期")) == current_date
+            and str(log.get("員工編號")) == str(member.get("員工編號"))
+        )
+    ]
+
+    # ======================
+    # 7. 防重複請假
+    # ======================
+    if "休假" in today_logs:
+        raise HTTPException(
+            status_code=409,
+            detail="該日期已經有請假紀錄"
+        )
+
+    # ======================
+    # 8. 寫入 Google Sheet
+    # ======================
+    try:
+        new_row = [
+            current_date,
+            current_time,
+            member.get("員工編號"),
+            member.get("姓名"),
+            "休假",
+            request.reason
+        ]
+
+        log_sheet.append_row(new_row)
+
+    except Exception as e:
+        logging.error(f"Error writing to Google Sheets: {e}")
+        raise HTTPException(status_code=500, detail="寫入失敗")
+
+    # ======================
+    # 9. 回傳
+    # ======================
+    return {
+        "status": "success",
+        "date": current_date,
+        "time": current_time,
+        "reason": request.reason
+    }
+
+# 🛠️ API 4：今日差勤紀錄查詢的 API
+@app.post("/api/attendance/query")
+def query_today_status(request: QueryRequest):
+    member = find_member_by_line_id(request.userId)
+    if not member:
+        raise HTTPException(status_code=403, detail="此 LINE 帳號尚未綁定。")
+        
+    current_date = datetime.now().strftime("%Y-%m-%d")
+    all_logs = log_sheet.get_all_records()
+    
+    # 篩選出該員工今天的全部打卡紀錄
+    today_user_logs = []
+    for log in all_logs:
+        if str(log.get("日期")) == current_date and str(log.get("員工編號")) == str(member.get("員工編號")):
+            today_user_logs.append({
+                "時間": log.get("時間"),
+                "狀態": log.get("差勤狀態"),
+                "備註": log.get("備註")
+            })
+            
+    return {
+        "status": "success",
+        "employeeName": member.get("姓名"),
+        "date": current_date,
+        "records": today_user_logs  # 會回傳一個陣列，讓 LLM 可以組織語言回答員工
+    }

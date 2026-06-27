@@ -1,0 +1,4 @@
+__pycache__/
+creds.json
+.env
+*.pyc
