@@ -180,8 +180,22 @@ def punch_clock(request: PunchRequest):
     }
 
 # 🛠️ API 3：請假紀錄的 API
-@app.post("/api/attendance/leave")
-def record_leave(request: LeaveRequest):
+# ======================
+# 請假批次 API
+# ======================
+
+from pydantic import BaseModel, Field
+from typing import List
+import time
+
+class LeaveBatchRequest(BaseModel):
+    userId: str
+    reason: str
+    dates: List[str] = Field(..., description="請假日期列表，格式 YYYY-MM-DD")
+
+
+@app.post("/api/attendance/leave/batch")
+def record_leave_batch(request: LeaveBatchRequest):
 
     # ======================
     # 1. 找員工
@@ -191,94 +205,114 @@ def record_leave(request: LeaveRequest):
         raise HTTPException(status_code=403, detail="此 LINE 帳號尚未綁定。")
 
     # ======================
-    # 2. 時間（台灣）
+    # 2. 基本檢查
     # ======================
     tw = pytz.timezone("Asia/Taipei")
     now = datetime.now(tw)
 
+    if not request.dates:
+        raise HTTPException(status_code=400, detail="請假日期列表不可為空")
+
+    if len(request.dates) > 30:
+        raise HTTPException(status_code=400, detail="單次最多請假 30 天")
+
     # ======================
-    # 3. 決定請假日期
+    # 3. 逐一處理（後端控制延遲）
     # ======================
-    if request.targetDate:
+    results = []
+
+    for target_date in request.dates:
+        result = {"date": target_date, "status": "", "message": ""}
+
+        # 日期格式
         try:
-            leave_date = datetime.strptime(request.targetDate, "%Y-%m-%d")
+            leave_date = datetime.strptime(target_date, "%Y-%m-%d")
         except ValueError:
-            raise HTTPException(
-                status_code=400,
-                detail="targetDate 格式錯誤，請使用 YYYY-MM-DD"
+            result["status"] = "failed"
+            result["message"] = "日期格式錯誤，需為 YYYY-MM-DD"
+            results.append(result)
+            continue
+
+        current_date = leave_date.strftime("%Y-%m-%d")
+        current_time = "00:00:00"
+
+        # 過去日期
+        if leave_date.date() < now.date():
+            result["status"] = "failed"
+            result["message"] = "不能申請過去日期"
+            results.append(result)
+            continue
+
+        # 超過 30 天
+        if (leave_date.date() - now.date()).days > 30:
+            result["status"] = "failed"
+            result["message"] = "請假不可超過 30 天後"
+            results.append(result)
+            continue
+
+        # 查詢當日紀錄
+        all_logs = log_sheet.get_all_records()
+        today_logs = [
+            str(log.get("差勤狀態"))
+            for log in all_logs
+            if (
+                str(log.get("日期")) == current_date
+                and str(log.get("員工編號")) == str(member.get("員工編號"))
             )
-    else:
-        leave_date = now
-
-    current_date = leave_date.strftime("%Y-%m-%d")
-
-    # ======================
-    # 4. 時間規則（你要求的）
-    # ======================
-    if request.targetDate:
-        current_time = "00:00:00"   # 未來請假固定時間
-    else:
-        current_time = now.strftime("%H:%M:%S")
-
-    # ======================
-    # 5. 日期限制
-    # ======================
-    if leave_date.date() < now.date():
-        raise HTTPException(status_code=400, detail="不能申請過去日期的請假")
-
-    if (leave_date.date() - now.date()).days > 30:
-        raise HTTPException(status_code=400, detail="請假不可超過 30 天後")
-
-    # ======================
-    # 6. 查詢當日紀錄
-    # ======================
-    all_logs = log_sheet.get_all_records()
-
-    today_logs = [
-        str(log.get("差勤狀態"))
-        for log in all_logs
-        if (
-            str(log.get("日期")) == current_date
-            and str(log.get("員工編號")) == str(member.get("員工編號"))
-        )
-    ]
-
-    # ======================
-    # 7. 防重複請假
-    # ======================
-    if "休假" in today_logs:
-        raise HTTPException(
-            status_code=409,
-            detail="該日期已經有請假紀錄"
-        )
-
-    # ======================
-    # 8. 寫入 Google Sheet
-    # ======================
-    try:
-        new_row = [
-            current_date,
-            current_time,
-            member.get("員工編號"),
-            member.get("姓名"),
-            "休假",
-            request.reason
         ]
 
-        log_sheet.append_row(new_row)
+        # 防重複
+        if "休假" in today_logs:
+            result["status"] = "failed"
+            result["message"] = "該日期已有請假紀錄"
+            results.append(result)
+            continue
 
-    except Exception as e:
-        logging.error(f"Error writing to Google Sheets: {e}")
-        raise HTTPException(status_code=500, detail="寫入失敗")
+        # 寫入（最多重試 1 次）
+        success = False
+        for attempt in range(2):
+            try:
+                new_row = [
+                    current_date,
+                    current_time,
+                    member.get("員工編號"),
+                    member.get("姓名"),
+                    "休假",
+                    request.reason
+                ]
+                log_sheet.append_row(new_row)
+                success = True
+                break
+            except Exception as e:
+                logging.error(f" 寫入失敗 ({current_date}, attempt {attempt+1}): {e}")
+                if attempt == 0:
+                    time.sleep(2)  # 失敗後等 2 秒重試
+
+        if success:
+            result["status"] = "ok"
+            result["message"] = "成功"
+        else:
+            result["status"] = "failed"
+            result["message"] = "寫入 Google Sheets 失敗"
+
+        results.append(result)
+
+        # 成功後延遲 1.5 秒，避免限流
+        if success and target_date != request.dates[-1]:
+            time.sleep(1.5)
 
     # ======================
-    # 9. 回傳
+    # 4. 回傳
     # ======================
+    ok_count = sum(1 for r in results if r["status"] == "ok")
+    fail_count = sum(1 for r in results if r["status"] == "failed")
+
     return {
-        "status": "success",
-        "date": current_date,
-        "time": current_time,
-        "reason": request.reason
+        "status": "success" if fail_count == 0 else "partial",
+        "total": len(results),
+        "ok": ok_count,
+        "failed": fail_count,
+        "results": results
     }
 
 # 🛠️ API 4：今日差勤紀錄查詢的 API
