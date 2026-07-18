@@ -1,4 +1,5 @@
 import logging
+import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from datetime import datetime
@@ -341,3 +342,80 @@ def query_today_status(request: QueryRequest):
         "date": current_date,
         "records": today_user_logs  # 會回傳一個陣列，讓 LLM 可以組織語言回答員工
     }
+
+
+# ===========================
+# 🛣️ 雪山隧道建議車道查詢
+# ===========================
+
+SNOW_API = "https://snow-tunnel.onrender.com/api/lanes"
+
+
+@app.get("/api/snow-tunnel")
+async def get_snow_tunnel(direction: str):
+    """
+    direction:
+        south / S / 南下
+        north / N / 北上
+    """
+
+    direction = direction.strip().lower()
+
+    if direction in ["south", "s", "南下"]:
+        api_dir = "S"
+        direction_name = "南下"
+
+    elif direction in ["north", "n", "北上"]:
+        api_dir = "N"
+        direction_name = "北上"
+
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="direction 必須為 south、north、S、N、南下 或 北上"
+        )
+
+    try:
+
+        async with httpx.AsyncClient(timeout=10) as client:
+
+            response = await client.get(
+                SNOW_API,
+                params={"dir": api_dir}
+            )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        if not data.get("ok"):
+            raise HTTPException(
+                status_code=500,
+                detail="來源 API 回傳失敗"
+            )
+
+        left_speed = data["avg"]["left"]
+        right_speed = data["avg"]["right"]
+
+        if left_speed > right_speed:
+            recommend = "左側車道"
+        elif right_speed > left_speed:
+            recommend = "右側車道"
+        else:
+            recommend = "左右車道速度相同"
+
+        return {
+            "status": "success",
+            "direction": direction_name,
+            "updateTime": data["dataTime"],
+            "leftLaneSpeed": left_speed,
+            "rightLaneSpeed": right_speed,
+            "recommendedLane": recommend,
+            "speedDifference": round(abs(left_speed - right_speed), 1)
+        }
+
+    except httpx.HTTPError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"無法取得雪山隧道資料：{str(e)}"
+        )
