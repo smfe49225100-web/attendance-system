@@ -364,11 +364,9 @@ async def get_snow_tunnel(direction: str):
     if direction in ["south", "s", "南下"]:
         api_dir = "S"
         direction_name = "南下"
-
     elif direction in ["north", "n", "北上"]:
         api_dir = "N"
         direction_name = "北上"
-
     else:
         raise HTTPException(
             status_code=400,
@@ -376,16 +374,13 @@ async def get_snow_tunnel(direction: str):
         )
 
     try:
-
         async with httpx.AsyncClient(timeout=10) as client:
-
             response = await client.get(
                 SNOW_API,
                 params={"dir": api_dir}
             )
 
         response.raise_for_status()
-
         data = response.json()
 
         if not data.get("ok"):
@@ -394,24 +389,40 @@ async def get_snow_tunnel(direction: str):
                 detail="來源 API 回傳失敗"
             )
 
-        left_speed = data["avg"]["left"]
-        right_speed = data["avg"]["right"]
+        avg_data = data.get("avg", {})
+        left_speed = avg_data.get("left", 0.0)
+        right_speed = avg_data.get("right", 0.0)
 
-        if left_speed > right_speed:
+        # 1. 優先採用 API 原生的推薦演算法 (rec: "left" | "right")
+        raw_rec = data.get("rec")
+        if raw_rec == "left":
             recommend = "左側車道"
-        elif right_speed > left_speed:
+        elif raw_rec == "right":
             recommend = "右側車道"
         else:
-            recommend = "左右車道速度相同"
+            # 備援邏輯：若無 rec 欄位才自己比對平均車速
+            if left_speed > right_speed:
+                recommend = "左側車道"
+            elif right_speed > left_speed:
+                recommend = "右側車道"
+            else:
+                recommend = "左右車道速度相同"
 
+        # 2. 組合回應內容 (加入路隊長警示與分差)
         return {
             "status": "success",
             "direction": direction_name,
-            "updateTime": data["dataTime"],
+            "entry": data.get("entry", ""),
+            "updateTime": data.get("dataTime"),
+            "polledAgo": data.get("polledAgo"),
             "leftLaneSpeed": left_speed,
             "rightLaneSpeed": right_speed,
             "recommendedLane": recommend,
-            "speedDifference": round(abs(left_speed - right_speed), 1)
+            "speedDifference": data.get("diff", round(abs(left_speed - right_speed), 1)),
+            "slowVehicleWarning": {
+                "left": data.get("captain", {}).get("left", False),
+                "right": data.get("captain", {}).get("right", False)
+            }
         }
 
     except httpx.HTTPError as e:
